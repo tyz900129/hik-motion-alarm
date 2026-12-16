@@ -2,6 +2,8 @@
 """实时监控页：摄像头卡片、启停监控、手动抓拍。"""
 from __future__ import annotations
 
+from datetime import datetime
+
 from PySide6.QtCore import QTimer, Qt
 from PySide6.QtWidgets import (
     QFrame,
@@ -15,8 +17,9 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
+from .. import db, schedule
 from ..monitor import STATE_TEXT, MonitorManager
-from .theme import STATUS_COLORS
+from .theme import STATUS_COLORS, WARNING_TEXT
 from .widgets import ImagePreviewDialog, SnapshotWorker, pixmap_from, page_hint
 
 
@@ -39,7 +42,7 @@ class CameraCard(QFrame):
         header.addStretch(1)
         self.dot = QLabel()
         self.dot.setFixedSize(10, 10)
-        self.dot.setStyleSheet("background: #6b7684; border-radius: 5px;")
+        self.dot.setStyleSheet(f"background: {STATUS_COLORS['stopped']}; border-radius: 5px;")
         header.addWidget(self.dot)
         self.state_label = QLabel("未监控")
         self.state_label.setObjectName("SubText")
@@ -52,12 +55,17 @@ class CameraCard(QFrame):
         addr.setObjectName("SubText")
         layout.addWidget(addr)
 
+        self.arm_label = QLabel("")
+        self.arm_label.setObjectName("ArmBadge")
+        layout.addWidget(self.arm_label, 0, Qt.AlignmentFlag.AlignLeft)
+        self.refresh_arm_status()
+
         self.last_label = QLabel("最近报警：-")
         self.last_label.setObjectName("SubText")
         layout.addWidget(self.last_label)
 
         self.suppress_label = QLabel("")
-        self.suppress_label.setStyleSheet("color: #f2c94c;")
+        self.suppress_label.setStyleSheet(f"color: {WARNING_TEXT}; font-weight: 600;")
         self.suppress_label.setVisible(False)
         layout.addWidget(self.suppress_label)
 
@@ -79,7 +87,7 @@ class CameraCard(QFrame):
         self.set_status("stopped", "")
 
     def set_status(self, state: str, message: str) -> None:
-        color = STATUS_COLORS.get(state, "#6b7684")
+        color = STATUS_COLORS.get(state, STATUS_COLORS["stopped"])
         self.dot.setStyleSheet(f"background: {color}; border-radius: 5px;")
         text = STATE_TEXT.get(state, state)
         self.state_label.setText(text)
@@ -96,6 +104,17 @@ class CameraCard(QFrame):
 
     def set_last_alarm(self, text: str) -> None:
         self.last_label.setText(f"最近报警：{text}")
+
+    def refresh_arm_status(self) -> None:
+        rules = db.list_arm_rules(int(self.camera["id"]))
+        info = schedule.armed_info(rules, datetime.now())
+        self.arm_label.setText(info["text"])
+        self.arm_label.setProperty("armed", "true" if info["armed"] else "false")
+        self.arm_label.setToolTip(
+            f"{info['detail']}\n可在「摄像头管理 → 布防时段」中修改"
+        )
+        self.arm_label.style().unpolish(self.arm_label)
+        self.arm_label.style().polish(self.arm_label)
 
     def set_suppression(self, info: dict | None) -> None:
         if not info or not info.get("active"):
@@ -166,6 +185,9 @@ class MonitorPage(QWidget):
     def _refresh_suppression(self) -> None:
         for camera_id in list(self.cards.keys()):
             self.manager.is_suppressed(int(camera_id))
+        # 同步刷新布防徽标，跨过时段边界后自动切换为布防 / 已撤防
+        for card in self.cards.values():
+            card.refresh_arm_status()
 
     def set_cameras(self, cameras: list[dict]) -> None:
         self.cameras = [dict(item) for item in cameras]

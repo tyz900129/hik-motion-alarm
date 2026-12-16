@@ -22,9 +22,10 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from .. import config, db
+from .. import config, db, schedule
 from ..monitor import STATE_TEXT, MonitorManager
 from .preset_dialog import PresetManagerDialog
+from .schedule_dialog import ScheduleDialog
 from .talk_dialog import TalkDialog
 from .widgets import CapabilityWorker, EnableMotionWorker, TestCameraWorker, form_label
 
@@ -251,6 +252,11 @@ class CameraPage(QWidget):
         preset_btn = QPushButton("话术预设")
         preset_btn.clicked.connect(self.open_presets)
         toolbar.addWidget(preset_btn)
+
+        schedule_btn = QPushButton("布防时段")
+        schedule_btn.setToolTip("为选中的摄像头设置移动侦测的启用时间段")
+        schedule_btn.clicked.connect(self.open_schedule)
+        toolbar.addWidget(schedule_btn)
         toolbar.addStretch(1)
 
         refresh_btn = QPushButton("刷新")
@@ -258,19 +264,19 @@ class CameraPage(QWidget):
         toolbar.addWidget(refresh_btn)
         root.addLayout(toolbar)
 
-        self.table = QTableWidget(0, 7)
+        self.table = QTableWidget(0, 8)
         self.table.setHorizontalHeaderLabels(
-            ["名称", "地址", "端口", "通道", "启用", "自动喊话", "监控状态"]
+            ["名称", "地址", "端口", "通道", "启用", "自动喊话", "布防时段", "监控状态"]
         )
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
-        self.table.horizontalHeader().setMinimumSectionSize(80)
+        self.table.horizontalHeader().setMinimumSectionSize(72)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for col in (2, 3, 4, 5, 6):
+        for col in (2, 3, 4, 5, 6, 7):
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.table.doubleClicked.connect(lambda _: self.edit_camera())
         root.addWidget(self.table, 1)
@@ -293,6 +299,19 @@ class CameraPage(QWidget):
             else:
                 talk_text = "否"
             self.table.setItem(row, 5, QTableWidgetItem(talk_text))
+            rules = db.list_arm_rules(int(camera["id"]))
+            schedule_item = QTableWidgetItem(_schedule_summary(rules))
+            if rules:
+                schedule_item.setToolTip(
+                    "\n".join(
+                        f"{schedule.describe_rule(rule)}"
+                        + ("" if rule.get("enabled", 1) else "（已停用）")
+                        for rule in rules
+                    )
+                )
+            else:
+                schedule_item.setToolTip("未设置时段规则，默认全天布防")
+            self.table.setItem(row, 6, schedule_item)
             self.update_status(
                 {
                     "camera_id": camera["id"],
@@ -389,15 +408,34 @@ class CameraPage(QWidget):
         dialog.exec()
         self.reload()
 
+    def open_schedule(self) -> None:
+        camera = self.selected_camera()
+        if camera is None:
+            QMessageBox.information(self, "提示", "请先选择一条摄像头记录")
+            return
+        dialog = ScheduleDialog(camera, self)
+        dialog.exec()
+        self.reload()
+        self.cameras_changed.emit()
+
     def update_status(self, payload: dict) -> None:
         camera_id = int(payload.get("camera_id", 0))
         state = payload.get("state", "stopped")
         for row, camera in enumerate(self._cameras):
             if int(camera["id"]) != camera_id:
                 continue
-            item = self.table.item(row, 6)
+            item = self.table.item(row, 7)
             if item is None:
                 item = QTableWidgetItem()
-                self.table.setItem(row, 6, item)
+                self.table.setItem(row, 7, item)
             item.setText(STATE_TEXT.get(state, state))
             break
+
+
+def _schedule_summary(rules: list[dict]) -> str:
+    enabled = [rule for rule in rules if rule.get("enabled", 1)]
+    if not enabled:
+        return "全天布防"
+    if len(enabled) == 1:
+        return schedule.describe_rule(enabled[0])
+    return f"{schedule.describe_rule(enabled[0])} 等 {len(enabled)} 条"

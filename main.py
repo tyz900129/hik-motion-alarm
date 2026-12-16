@@ -6,7 +6,7 @@ from PySide6.QtWidgets import QApplication
 
 from app import config, db
 from app.ui.main_window import MainWindow
-from app.ui.theme import STYLE
+from app.ui.theme import apply_theme
 
 
 def main() -> int:
@@ -15,7 +15,7 @@ def main() -> int:
 
     app = QApplication(sys.argv)
     app.setApplicationName("海康移动侦测报警")
-    app.setStyleSheet(STYLE)
+    apply_theme(app)
 
     window = MainWindow()
     window.show()

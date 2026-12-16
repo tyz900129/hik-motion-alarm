@@ -85,8 +85,20 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS arm_rules (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                camera_id INTEGER NOT NULL,
+                name TEXT NOT NULL DEFAULT '',
+                days TEXT NOT NULL DEFAULT '0,1,2,3,4,5,6',
+                start_min INTEGER NOT NULL DEFAULT 0,
+                end_min INTEGER NOT NULL DEFAULT 1440,
+                enabled INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_alarms_time ON alarms(alarm_time);
             CREATE INDEX IF NOT EXISTS idx_alarms_camera ON alarms(camera_id);
+            CREATE INDEX IF NOT EXISTS idx_arm_rules_camera ON arm_rules(camera_id);
             """
         )
         # 旧数据库补字段：报警自动喊话开关、绑定的喊话话术预设
@@ -158,6 +170,7 @@ def update_camera(camera_id: int, data: dict) -> None:
 def delete_camera(camera_id: int) -> None:
     with session() as conn:
         conn.execute("DELETE FROM cameras WHERE id = ?", (camera_id,))
+        conn.execute("DELETE FROM arm_rules WHERE camera_id = ?", (camera_id,))
         # 保留历史报警记录，仅解除摄像头关联
         conn.execute("UPDATE alarms SET camera_id = NULL WHERE camera_id = ?", (camera_id,))
 
@@ -279,3 +292,81 @@ def delete_preset(preset_id: int) -> None:
             "UPDATE cameras SET talk_preset_id = 0, auto_talk = 0 WHERE talk_preset_id = ?",
             (int(preset_id),),
         )
+
+
+# ---------------- 布防时段规则 ----------------
+
+def _normalize_days(days) -> str:
+    from . import schedule
+
+    return schedule.dump_days(days)
+
+
+def list_arm_rules(camera_id: int | None = None) -> list[dict]:
+    sql = "SELECT * FROM arm_rules"
+    params: list = []
+    if camera_id is not None:
+        sql += " WHERE camera_id = ?"
+        params.append(int(camera_id))
+    sql += " ORDER BY start_min, id"
+    with session() as conn:
+        return [dict(row) for row in conn.execute(sql, params)]
+
+
+def get_arm_rule(rule_id: int) -> dict | None:
+    with session() as conn:
+        row = conn.execute("SELECT * FROM arm_rules WHERE id = ?", (int(rule_id),)).fetchone()
+        return dict(row) if row else None
+
+
+def add_arm_rule(
+    camera_id: int,
+    name: str,
+    days,
+    start_min: int,
+    end_min: int,
+    enabled: bool = True,
+) -> int:
+    with session() as conn:
+        cur = conn.execute(
+            """INSERT INTO arm_rules(camera_id, name, days, start_min, end_min, enabled, created_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?)""",
+            (
+                int(camera_id),
+                (name or "").strip(),
+                _normalize_days(days),
+                int(start_min),
+                int(end_min),
+                1 if enabled else 0,
+                _now(),
+            ),
+        )
+        return int(cur.lastrowid)
+
+
+def update_arm_rule(
+    rule_id: int,
+    name: str,
+    days,
+    start_min: int,
+    end_min: int,
+    enabled: bool = True,
+) -> None:
+    with session() as conn:
+        conn.execute(
+            """UPDATE arm_rules SET name = ?, days = ?, start_min = ?, end_min = ?, enabled = ?
+               WHERE id = ?""",
+            (
+                (name or "").strip(),
+                _normalize_days(days),
+                int(start_min),
+                int(end_min),
+                1 if enabled else 0,
+                int(rule_id),
+            ),
+        )
+
+
+def delete_arm_rule(rule_id: int) -> None:
+    with session() as conn:
+        conn.execute("DELETE FROM arm_rules WHERE id = ?", (int(rule_id),))

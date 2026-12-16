@@ -8,7 +8,7 @@ from datetime import datetime
 
 from PySide6.QtCore import QObject, QThread, Signal
 
-from . import config, db
+from . import config, db, schedule
 from .isapi import IsapiClient, event_name, is_motion_event, normalize_time
 
 STATE_TEXT = {
@@ -136,6 +136,8 @@ class MonitorManager(QObject):
         self._states: dict[int, dict] = {}
         # 摄像头ID -> {"until": 时间戳, "minutes": 分钟, "reason": 处置动作}
         self._suppress: dict[int, dict] = {}
+        # 非布防时段忽略日志的节流时间戳（摄像头ID -> monotonic）
+        self._disarmed_log: dict[int, float] = {}
 
     # ---------------- 启停 ----------------
 
@@ -271,6 +273,14 @@ class MonitorManager(QObject):
 
     def _on_event(self, camera: dict, payload: dict) -> None:
         camera_id = int(camera["id"])
+        # 布防时段判定（服务端）：不在时段内直接忽略，不落库、不弹窗、不播报、不自动喊话
+        if not schedule.is_armed(db.list_arm_rules(camera_id), datetime.now()):
+            last = self._disarmed_log.get(camera_id, 0.0)
+            if time.monotonic() - last > 60:
+                self._disarmed_log[camera_id] = time.monotonic()
+                name = camera.get("name") or camera_id
+                self.log.emit(f"{name} 当前不在布防时段，已忽略移动侦测事件")
+            return
         if self._in_suppression(camera_id):
             return
 
