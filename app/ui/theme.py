@@ -98,6 +98,7 @@ QSlider::handle:horizontal {
 }
 QSplitter::handle { background: transparent; }
 QToolTip { background: #1b232d; color: #dbe3ec; border: 1px solid #2c3947; padding: 4px; }
+QStatusBar { background: #141a21; color: #9aa7b4; border-top: 1px solid #232c36; }
 """
 
 STYLE = (

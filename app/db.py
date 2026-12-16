@@ -35,8 +35,21 @@ def session() -> Iterator[sqlite3.Connection]:
         conn.close()
 
 
+DEFAULT_TALK_PRESETS = (
+    ("提示离开", "您已进入监控区域，请立即离开"),
+    ("注意安全", "您已进入监控区域，请注意安全"),
+    ("禁止停车", "此处禁止停车，请立即驶离"),
+)
+
+
 def init_db() -> None:
     with session() as conn:
+        has_presets_table = (
+            conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name='talk_presets'"
+            ).fetchone()
+            is not None
+        )
         conn.executescript(
             """
             CREATE TABLE IF NOT EXISTS cameras (
@@ -48,6 +61,8 @@ def init_db() -> None:
                 password TEXT NOT NULL DEFAULT '',
                 channel INTEGER NOT NULL DEFAULT 1,
                 enabled INTEGER NOT NULL DEFAULT 1,
+                auto_talk INTEGER NOT NULL DEFAULT 0,
+                talk_preset_id INTEGER NOT NULL DEFAULT 0,
                 created_at TEXT NOT NULL
             );
 
@@ -63,10 +78,31 @@ def init_db() -> None:
                 created_at TEXT NOT NULL
             );
 
+            CREATE TABLE IF NOT EXISTS talk_presets (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL,
+                content TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+
             CREATE INDEX IF NOT EXISTS idx_alarms_time ON alarms(alarm_time);
             CREATE INDEX IF NOT EXISTS idx_alarms_camera ON alarms(camera_id);
             """
         )
+        # 旧数据库补字段：报警自动喊话开关、绑定的喊话话术预设
+        camera_columns = {row["name"] for row in conn.execute("PRAGMA table_info(cameras)")}
+        if "auto_talk" not in camera_columns:
+            conn.execute("ALTER TABLE cameras ADD COLUMN auto_talk INTEGER NOT NULL DEFAULT 0")
+        if "talk_preset_id" not in camera_columns:
+            conn.execute(
+                "ALTER TABLE cameras ADD COLUMN talk_preset_id INTEGER NOT NULL DEFAULT 0"
+            )
+        if not has_presets_table:
+            for name, content in DEFAULT_TALK_PRESETS:
+                conn.execute(
+                    "INSERT INTO talk_presets(name, content, created_at) VALUES(?, ?, ?)",
+                    (name, content, _now()),
+                )
 
 
 # ---------------- 摄像头 ----------------
@@ -89,12 +125,15 @@ def get_camera(camera_id: int) -> dict | None:
 def add_camera(data: dict) -> int:
     with session() as conn:
         cur = conn.execute(
-            """INSERT INTO cameras(name, host, port, username, password, channel, enabled, created_at)
-               VALUES(?, ?, ?, ?, ?, ?, ?, ?)""",
+            """INSERT INTO cameras(name, host, port, username, password, channel, enabled,
+                                   auto_talk, talk_preset_id, created_at)
+               VALUES(?, ?, ?, ?, ?, ?, ?, ?, ?, ?)""",
             (
                 data["name"], data["host"], int(data.get("port") or 80),
                 data.get("username", ""), data.get("password", ""),
-                int(data.get("channel") or 1), 1 if data.get("enabled", True) else 0, _now(),
+                int(data.get("channel") or 1), 1 if data.get("enabled", True) else 0,
+                1 if data.get("auto_talk", False) else 0,
+                int(data.get("talk_preset_id") or 0), _now(),
             ),
         )
         return int(cur.lastrowid)
@@ -103,12 +142,15 @@ def add_camera(data: dict) -> int:
 def update_camera(camera_id: int, data: dict) -> None:
     with session() as conn:
         conn.execute(
-            """UPDATE cameras SET name=?, host=?, port=?, username=?, password=?, channel=?, enabled=?
+            """UPDATE cameras SET name=?, host=?, port=?, username=?, password=?, channel=?, enabled=?,
+                                  auto_talk=?, talk_preset_id=?
                WHERE id=?""",
             (
                 data["name"], data["host"], int(data.get("port") or 80),
                 data.get("username", ""), data.get("password", ""),
-                int(data.get("channel") or 1), 1 if data.get("enabled", True) else 0, camera_id,
+                int(data.get("channel") or 1), 1 if data.get("enabled", True) else 0,
+                1 if data.get("auto_talk", False) else 0,
+                int(data.get("talk_preset_id") or 0), camera_id,
             ),
         )
 
@@ -197,3 +239,43 @@ def list_alarms(
 def delete_alarm(alarm_id: int) -> None:
     with session() as conn:
         conn.execute("DELETE FROM alarms WHERE id = ?", (alarm_id,))
+
+
+# ---------------- 喊话话术预设 ----------------
+
+def list_presets() -> list[dict]:
+    with session() as conn:
+        return [dict(row) for row in conn.execute("SELECT * FROM talk_presets ORDER BY id")]
+
+
+def get_preset(preset_id: int) -> dict | None:
+    with session() as conn:
+        row = conn.execute("SELECT * FROM talk_presets WHERE id = ?", (int(preset_id),)).fetchone()
+        return dict(row) if row else None
+
+
+def add_preset(name: str, content: str) -> int:
+    with session() as conn:
+        cur = conn.execute(
+            "INSERT INTO talk_presets(name, content, created_at) VALUES(?, ?, ?)",
+            (name, content, _now()),
+        )
+        return int(cur.lastrowid)
+
+
+def update_preset(preset_id: int, name: str, content: str) -> None:
+    with session() as conn:
+        conn.execute(
+            "UPDATE talk_presets SET name = ?, content = ? WHERE id = ?",
+            (name, content, int(preset_id)),
+        )
+
+
+def delete_preset(preset_id: int) -> None:
+    with session() as conn:
+        conn.execute("DELETE FROM talk_presets WHERE id = ?", (int(preset_id),))
+        # 解除摄像头与已删除话术的绑定，并关闭自动喊话，避免触发时找不到话术
+        conn.execute(
+            "UPDATE cameras SET talk_preset_id = 0, auto_talk = 0 WHERE talk_preset_id = ?",
+            (int(preset_id),),
+        )

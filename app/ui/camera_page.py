@@ -6,6 +6,7 @@ from PySide6.QtCore import Qt, Signal
 from PySide6.QtWidgets import (
     QAbstractItemView,
     QCheckBox,
+    QComboBox,
     QDialog,
     QFormLayout,
     QHBoxLayout,
@@ -23,6 +24,7 @@ from PySide6.QtWidgets import (
 
 from .. import config, db
 from ..monitor import STATE_TEXT, MonitorManager
+from .preset_dialog import PresetManagerDialog
 from .talk_dialog import TalkDialog
 from .widgets import CapabilityWorker, EnableMotionWorker, TestCameraWorker, form_label
 
@@ -32,7 +34,7 @@ class CameraDialog(QDialog):
         super().__init__(parent)
         self.camera = dict(camera or {})
         self.setWindowTitle("编辑摄像头" if camera else "添加摄像头")
-        self.resize(500, 460)
+        self.resize(520, 580)
         self._worker = None
 
         root = QVBoxLayout(self)
@@ -72,7 +74,22 @@ class CameraDialog(QDialog):
         self.enabled_check = QCheckBox("启用该路监控")
         self.enabled_check.setChecked(bool(self.camera.get("enabled", 1)))
         form.addRow(form_label("状态"), self.enabled_check)
+
+        self.auto_talk_check = QCheckBox("移动侦测报警时自动通过摄像头喇叭喊话")
+        self.auto_talk_check.setChecked(bool(self.camera.get("auto_talk", 0)))
+        form.addRow(form_label("自动喊话"), self.auto_talk_check)
+
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(8)
+        self.preset_combo = QComboBox()
+        preset_row.addWidget(self.preset_combo, 1)
+        manage_btn = QPushButton("管理话术…")
+        manage_btn.clicked.connect(self._manage_presets)
+        preset_row.addWidget(manage_btn)
+        form.addRow(form_label("喊话话术"), preset_row)
         root.addLayout(form)
+
+        self._load_presets()
 
         self.result_label = QLabel("")
         self.result_label.setObjectName("SubText")
@@ -100,6 +117,26 @@ class CameraDialog(QDialog):
         buttons.addWidget(save_btn)
         root.addLayout(buttons)
 
+    def _load_presets(self, select_id: int | None = None) -> None:
+        current = int(self.camera.get("talk_preset_id") or 0) if select_id is None else int(select_id or 0)
+        presets = db.list_presets()
+        self.preset_combo.clear()
+        if not presets:
+            self.preset_combo.addItem("暂无话术，请点击「管理话术…」新增", 0)
+        else:
+            self.preset_combo.addItem("请选择话术", 0)
+            for preset in presets:
+                self.preset_combo.addItem(
+                    f"{preset.get('name', '')} — {preset.get('content', '')}", int(preset["id"])
+                )
+        index = self.preset_combo.findData(current)
+        self.preset_combo.setCurrentIndex(max(index, 0))
+
+    def _manage_presets(self) -> None:
+        current = int(self.preset_combo.currentData() or 0)
+        PresetManagerDialog(self).exec()
+        self._load_presets(current)
+
     def _current_data(self, require_name: bool = True) -> dict | None:
         data = {
             "name": self.name_edit.text().strip(),
@@ -109,12 +146,19 @@ class CameraDialog(QDialog):
             "password": self.pwd_edit.text(),
             "channel": self.channel_spin.value(),
             "enabled": self.enabled_check.isChecked(),
+            "auto_talk": self.auto_talk_check.isChecked(),
+            "talk_preset_id": int(self.preset_combo.currentData() or 0),
         }
         if not data["host"]:
             QMessageBox.warning(self, "提示", "请填写摄像头 IP 地址")
             return None
         if require_name and not data["name"]:
             QMessageBox.warning(self, "提示", "请填写摄像头名称")
+            return None
+        if data["auto_talk"] and data["talk_preset_id"] <= 0:
+            QMessageBox.warning(
+                self, "提示", "已开启自动喊话，请先选择喊话话术（可点击「管理话术…」新增）"
+            )
             return None
         return data
 
@@ -203,6 +247,10 @@ class CameraPage(QWidget):
         talk_btn = QPushButton("远程喊话")
         talk_btn.clicked.connect(self.open_talk)
         toolbar.addWidget(talk_btn)
+
+        preset_btn = QPushButton("话术预设")
+        preset_btn.clicked.connect(self.open_presets)
+        toolbar.addWidget(preset_btn)
         toolbar.addStretch(1)
 
         refresh_btn = QPushButton("刷新")
@@ -210,8 +258,10 @@ class CameraPage(QWidget):
         toolbar.addWidget(refresh_btn)
         root.addLayout(toolbar)
 
-        self.table = QTableWidget(0, 6)
-        self.table.setHorizontalHeaderLabels(["名称", "地址", "端口", "通道", "启用", "监控状态"])
+        self.table = QTableWidget(0, 7)
+        self.table.setHorizontalHeaderLabels(
+            ["名称", "地址", "端口", "通道", "启用", "自动喊话", "监控状态"]
+        )
         self.table.verticalHeader().setVisible(False)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
@@ -220,13 +270,14 @@ class CameraPage(QWidget):
         self.table.horizontalHeader().setMinimumSectionSize(80)
         self.table.horizontalHeader().setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         self.table.horizontalHeader().setSectionResizeMode(1, QHeaderView.ResizeMode.Stretch)
-        for col in (2, 3, 4, 5):
+        for col in (2, 3, 4, 5, 6):
             self.table.horizontalHeader().setSectionResizeMode(col, QHeaderView.ResizeMode.ResizeToContents)
         self.table.doubleClicked.connect(lambda _: self.edit_camera())
         root.addWidget(self.table, 1)
 
     def reload(self) -> None:
         self._cameras = db.list_cameras()
+        presets = {int(item["id"]): item for item in db.list_presets()}
         self.table.setRowCount(len(self._cameras))
         for row, camera in enumerate(self._cameras):
             name_item = QTableWidgetItem(camera.get("name", ""))
@@ -236,6 +287,12 @@ class CameraPage(QWidget):
             self.table.setItem(row, 2, QTableWidgetItem(str(camera.get("port", 80))))
             self.table.setItem(row, 3, QTableWidgetItem(str(camera.get("channel", 1))))
             self.table.setItem(row, 4, QTableWidgetItem("是" if camera.get("enabled") else "否"))
+            if camera.get("auto_talk"):
+                preset = presets.get(int(camera.get("talk_preset_id") or 0))
+                talk_text = f"是（{preset.get('name') if preset else '未绑定话术'}）"
+            else:
+                talk_text = "否"
+            self.table.setItem(row, 5, QTableWidgetItem(talk_text))
             self.update_status(
                 {
                     "camera_id": camera["id"],
@@ -327,15 +384,20 @@ class CameraPage(QWidget):
             return
         TalkDialog(camera, config.load_config(), self).exec()
 
+    def open_presets(self) -> None:
+        dialog = PresetManagerDialog(self)
+        dialog.exec()
+        self.reload()
+
     def update_status(self, payload: dict) -> None:
         camera_id = int(payload.get("camera_id", 0))
         state = payload.get("state", "stopped")
         for row, camera in enumerate(self._cameras):
             if int(camera["id"]) != camera_id:
                 continue
-            item = self.table.item(row, 5)
+            item = self.table.item(row, 6)
             if item is None:
                 item = QTableWidgetItem()
-                self.table.setItem(row, 5, item)
+                self.table.setItem(row, 6, item)
             item.setText(STATE_TEXT.get(state, state))
             break

@@ -24,6 +24,7 @@ from .camera_page import CameraPage
 from .monitor_page import MonitorPage
 from .popup import AlarmPopup
 from .settings_page import SettingsPage
+from .widgets import TalkWorker
 
 
 class MainWindow(QMainWindow):
@@ -41,6 +42,9 @@ class MainWindow(QMainWindow):
 
         self._popup_queue: deque = deque()
         self._active_popup: AlarmPopup | None = None
+        # 自动喊话后台线程：同一摄像头同时只播放一条，避免对讲通道互相覆盖
+        self._talk_workers: set[TalkWorker] = set()
+        self._talk_cameras: set[int] = set()
 
         self._build_ui()
         self._connect_signals()
@@ -174,6 +178,8 @@ class MainWindow(QMainWindow):
         if camera_id is not None:
             self.monitor_page.set_last_alarm(int(camera_id), record.get("alarm_time", ""))
 
+        self._auto_talk(record)
+
         if self.cfg.get("voice_enabled", True):
             template = self.cfg.get("voice_text") or "注意，{camera} 检测到移动"
             name = record.get("camera_name") or ""
@@ -187,6 +193,44 @@ class MainWindow(QMainWindow):
 
         if self.stack.currentWidget() is self.alarm_page:
             self.alarm_page.refresh()
+
+    # ---------------- 自动喊话 ----------------
+
+    def _auto_talk(self, record: dict) -> None:
+        """按摄像头绑定的预设话术，自动通过摄像头对讲喇叭播放。"""
+        camera_id = record.get("camera_id")
+        if not camera_id:
+            return
+        camera_id = int(camera_id)
+        camera = db.get_camera(camera_id)
+        if camera is None or not camera.get("auto_talk"):
+            return
+        preset_id = int(camera.get("talk_preset_id") or 0)
+        preset = db.get_preset(preset_id) if preset_id else None
+        if preset is None:
+            return
+        text = (preset.get("content") or "").strip()
+        if not text:
+            return
+        name = camera.get("name") or f"#{camera_id}"
+        if camera_id in self._talk_cameras:
+            self.statusBar().showMessage(f"{name} 上一次自动喊话尚未结束，本次跳过", 5000)
+            return
+
+        self._talk_cameras.add(camera_id)
+        worker = TalkWorker(camera, text, self)
+        self._talk_workers.add(worker)
+
+        def on_done(ok: bool, message: str) -> None:
+            self._talk_cameras.discard(camera_id)
+            self._talk_workers.discard(worker)
+            worker.deleteLater()
+            prefix = "自动喊话完成" if ok else "自动喊话失败"
+            self.statusBar().showMessage(f"{name} {prefix}：{message}", 8000)
+
+        worker.done.connect(on_done)
+        self.statusBar().showMessage(f"{name} 触发移动侦测，正在自动喊话…", 5000)
+        worker.start()
 
     def _show_next_popup(self) -> None:
         if self._active_popup is not None:
@@ -243,4 +287,12 @@ class MainWindow(QMainWindow):
         if popup is not None:
             popup.close()
         self.manager.shutdown()
+        for worker in list(self._talk_workers):
+            if worker.isRunning():
+                worker.wait(2000)
+                if worker.isRunning():
+                    worker.terminate()
+                    worker.wait(500)
+        self._talk_workers.clear()
+        self._talk_cameras.clear()
         event.accept()

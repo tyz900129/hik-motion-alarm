@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import (
+    QComboBox,
     QDialog,
     QHBoxLayout,
     QLabel,
@@ -13,6 +14,7 @@ from PySide6.QtWidgets import (
     QVBoxLayout,
 )
 
+from .. import db
 from .widgets import TalkWorker
 
 
@@ -23,7 +25,7 @@ class TalkDialog(QDialog):
         self.cfg = dict(cfg or {})
         self._worker: TalkWorker | None = None
         self.setWindowTitle(f"远程喊话 - {camera.get('name') or ''}")
-        self.resize(560, 260)
+        self.resize(580, 300)
 
         root = QVBoxLayout(self)
         root.setContentsMargins(20, 18, 20, 18)
@@ -43,8 +45,33 @@ class TalkDialog(QDialog):
         addr.setObjectName("SubText")
         root.addWidget(addr)
 
-        self.text_edit = QLineEdit(self.cfg.get("talk_text") or "您已进入监控区域，请注意安全")
+        preset_row = QHBoxLayout()
+        preset_row.setSpacing(10)
+        preset_label = QLabel("话术预设")
+        preset_label.setObjectName("FieldLabel")
+        preset_row.addWidget(preset_label)
+        self.preset_combo = QComboBox()
+        self.preset_combo.addItem("自定义输入", 0)
+        for preset in db.list_presets():
+            self.preset_combo.addItem(
+                f"{preset.get('name', '')} — {preset.get('content', '')}", int(preset["id"])
+            )
+        preset_row.addWidget(self.preset_combo, 1)
+        root.addLayout(preset_row)
+
+        preset_id = int(camera.get("talk_preset_id") or 0)
+        initial_text = self.cfg.get("talk_text") or "您已进入监控区域，请注意安全"
+        preset = db.get_preset(preset_id) if preset_id else None
+        if preset is not None:
+            initial_text = preset.get("content") or initial_text
+            index = self.preset_combo.findData(preset_id)
+            if index >= 0:
+                self.preset_combo.setCurrentIndex(index)
+
+        self.text_edit = QLineEdit(initial_text)
         self.text_edit.setPlaceholderText("例如：您已进入监控区域，请立即离开")
+        self.text_edit.textEdited.connect(self._on_text_edited)
+        self.preset_combo.currentIndexChanged.connect(self._on_preset_changed)
         root.addWidget(self.text_edit)
 
         self.status_label = QLabel("")
@@ -65,6 +92,21 @@ class TalkDialog(QDialog):
         self.send_btn.clicked.connect(self._send)
         buttons.addWidget(self.send_btn)
         root.addLayout(buttons)
+
+    def _on_preset_changed(self, _index: int) -> None:
+        preset_id = int(self.preset_combo.currentData() or 0)
+        if preset_id <= 0:
+            return
+        preset = db.get_preset(preset_id)
+        if preset is not None:
+            self.text_edit.setText(preset.get("content", ""))
+
+    def _on_text_edited(self, _text: str) -> None:
+        # 手动修改文本后切回「自定义输入」，避免误解为仍在用预设
+        if int(self.preset_combo.currentData() or 0) != 0:
+            self.preset_combo.blockSignals(True)
+            self.preset_combo.setCurrentIndex(0)
+            self.preset_combo.blockSignals(False)
 
     def _send(self) -> None:
         if self._worker is not None:
